@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ssrr-midi"                      # "ssrr" is taken on PyPI; the module is still imported as ssrr
+version = "0.1.0"
+description = "Self-Similarity Repetition Rate: how much of a performance-MIDI piece repeats earlier material"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Luke Yi" }]
+requires-python = ">=3.11"
+dependencies = ["numpy", "pandas", "torch", "pretty_midi", "matplotlib"]
+keywords = ["music", "midi", "repetition", "self-similarity", "music generation", "evaluation"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Intended Audience :: Science/Research",
+    "Topic :: Multimedia :: Sound/Audio :: MIDI",
+    "Topic :: Scientific/Engineering",
+]
+
+[project.urls]
+Homepage = "https://github.com/emianity/SSRR"
+Repository = "https://github.com/emianity/SSRR"
+Issues = "https://github.com/emianity/SSRR/issues"
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+ssrr = "ssrr:main"
+ssrr-reference = "ssrr_reference:main"
+ssrr-plot = "ssrr_plot:main"
+
+[tool.setuptools]
+py-modules = ["ssrr", "ssrr_reference", "ssrr_plot"]

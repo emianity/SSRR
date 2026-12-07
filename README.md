@@ -26,11 +26,18 @@ tests/test_ssrr.py  sanity checks on synthetic pieces
 ## Installation
 
 ```bash
-pip install -r requirements.txt     # numpy, pandas, torch, pretty_midi, matplotlib
+pip install ssrr-midi               # numpy, pandas, torch, pretty_midi, matplotlib
 ```
 
-SSRR runs on the CPU, and a CPU-only PyTorch build is enough. Tested with Python 3.11, numpy 2.3, pandas 2.3,
-PyTorch 2.8, pretty_midi 0.2.11 and matplotlib 3.10.
+This installs the module `ssrr` and three commands: `ssrr` (the same as `python ssrr.py` below), `ssrr-reference`
+and `ssrr-plot`. From a clone of this repository, use `pip install .` instead, or `pip install -e ".[test]"` to work
+on the code and run the tests. The scripts also run without installing: `pip install -r requirements.txt`, then
+`python ssrr.py ...`.
+
+SSRR runs on the CPU, and a CPU-only PyTorch build is enough. On Linux, plain `pip install torch` downloads the much
+larger CUDA build, so install the CPU build first:
+`pip install torch --index-url https://download.pytorch.org/whl/cpu`. Tested with Python 3.11, numpy 2.3,
+pandas 2.3, PyTorch 2.8, pretty_midi 0.2.11 and matplotlib 3.10.
 
 ## Quick start
 
@@ -249,6 +256,7 @@ allow that much memory per worker for your longest pieces.
 
 ```bash
 python tests/test_ssrr.py        # or: python -m pytest tests
+cd /tmp && SSRR_TEST_INSTALLED=1 python -m pytest /path/to/SSRR/tests    # test the installed package instead
 ```
 
 The tests build synthetic pieces and check that:
@@ -277,5 +285,5 @@ The tests build synthetic pieces and check that:
 
 ## License
 
-SSRR is released under the [MIT License](LICENSE): you may use, modify and redistribute it for any purpose,
+SSRR is released under the [MIT License](https://github.com/emianity/SSRR/blob/main/LICENSE): you may use, modify and redistribute it for any purpose,
 including commercial use, provided the copyright and license notice are kept.

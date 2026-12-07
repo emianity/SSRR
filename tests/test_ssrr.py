@@ -1,15 +1,37 @@
-"""Sanity checks of SSRR on synthetic pieces. Run with ``python -m pytest tests`` or ``python tests/test_ssrr.py``."""
+"""Sanity checks of SSRR on synthetic pieces. Run with ``python -m pytest tests`` or ``python tests/test_ssrr.py``.
+
+With SSRR_TEST_INSTALLED=1 they test the installed package instead of this checkout: ssrr is imported from where it
+is installed, and the commands ssrr, ssrr-reference and ssrr-plot are run. Run them from outside the checkout:
+``cd /tmp && SSRR_TEST_INSTALLED=1 python -m pytest /path/to/SSRR/tests``."""
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
 
 import numpy as np
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.realpath(__file__))
 ROOT = os.path.dirname(HERE)
-sys.path.insert(0, ROOT)
+INSTALLED = os.environ.get("SSRR_TEST_INSTALLED") == "1"
+if not INSTALLED:
+    sys.path.insert(0, ROOT)
 import ssrr  # noqa: E402
+
+if INSTALLED and os.path.dirname(os.path.realpath(ssrr.__file__)) == ROOT:
+    raise ImportError(f"SSRR_TEST_INSTALLED=1, but ssrr was imported from the checkout ({ssrr.__file__}): "
+                      "run the tests from outside it")
+
+
+def command(script):
+    """How to run a script: ``python <checkout>/<script>.py``, or the installed command (ssrr_plot: ssrr-plot)."""
+    if not INSTALLED:
+        return [sys.executable, os.path.join(ROOT, f"{script}.py")]
+    name = script.replace("_", "-")
+    exe = shutil.which(name, path=os.pathsep.join([os.path.dirname(sys.executable), os.environ.get("PATH", "")]))
+    assert exe, f"the command {name} is not installed"
+    return [exe]
 
 
 def passage(rng, seconds, t0=0.0):
@@ -104,7 +126,7 @@ def score_cmd(d, out, *extra):
     """Write repeat.mid and random.mid under d/midi; the command that scores them as group demo into out."""
     for name, notes in [("repeat.mid", A + shifted(A, 40)), ("random.mid", sorted(A + B))]:
         write_midi(os.path.join(d, "midi", name), notes)
-    return [sys.executable, os.path.join(ROOT, "ssrr.py"), "score", f"demo={d}/midi", "--out", out, "--procs", "2", *extra]
+    return [*command("ssrr"), "score", f"demo={d}/midi", "--out", out, "--procs", "2", *extra]
 
 
 def strict_thresholds(d):
@@ -179,7 +201,7 @@ def test_reference_caches_are_kept_apart_by_reference_folder():
         write_midi(os.path.join(d, "ref2", "short.mid"), sorted(A + B))
 
         def reference(ref, out):
-            subprocess.run([sys.executable, os.path.join(ROOT, "ssrr_reference.py"), scores, "--reference",
+            subprocess.run([*command("ssrr_reference"), scores, "--reference",
                             os.path.join(d, ref), "--out", os.path.join(d, out), "--min_seconds", "0", "--min_real",
                             "1", "--real_pieces", "2", "--procs", "2"], capture_output=True, text=True, check=True)
             return pd.read_csv(os.path.join(d, out, "per_sample.csv"))[["n_real", "phrase_cover_real"]]
@@ -198,7 +220,7 @@ def test_reference_with_no_bin_of_enough_real_excerpts():
         subprocess.run(cmd, capture_output=True, text=True, check=True)
         subprocess.run(cmd + ["--thresholds", strict_thresholds(d)], capture_output=True, text=True, check=True)
         write_midi(os.path.join(d, "real", "one.mid"), sorted(A + B))      # one performance < --min_real 20
-        r = subprocess.run([sys.executable, os.path.join(ROOT, "ssrr_reference.py"), scores, "--reference",
+        r = subprocess.run([*command("ssrr_reference"), scores, "--reference",
                             os.path.join(d, "real"), "--out", ref, "--min_seconds", "0", "--procs", "2"],
                            capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
@@ -206,6 +228,18 @@ def test_reference_with_no_bin_of_enough_real_excerpts():
         # only the 2 rows under the default thresholds, both without a reference
         assert summ.samples.tolist() == [2] and summ.no_real.tolist() == [2]
         assert len(pd.read_csv(os.path.join(ref, "per_sample.csv"))) == 2
+
+
+def test_plot_draws_one_panel_per_file():
+    with tempfile.TemporaryDirectory() as d:
+        a, b = os.path.join(d, "a.mid"), os.path.join(d, "b.mid")
+        write_midi(a, A + shifted(A, 40))
+        write_midi(b, sorted(A + B))
+        r = subprocess.run([*command("ssrr_plot"), a, b, "--out", os.path.join(d, "ssm")], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        assert all(os.path.getsize(os.path.join(d, f"ssm.{ext}")) > 0 for ext in ("png", "pdf"))
+        cover = dict(re.findall(r"^(\S+): .*?phrase cover ([\d.]+)%", r.stdout, re.M))
+        assert 45 < float(cover["a.mid"]) <= 55 and float(cover["b.mid"]) < 2, r.stdout
 
 
 if __name__ == "__main__":

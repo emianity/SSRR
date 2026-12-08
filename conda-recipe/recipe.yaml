@@ -17,7 +17,7 @@ package:
 
 source:
   url: https://files.pythonhosted.org/packages/source/s/ssrr-midi/ssrr_midi-${{ version }}.tar.gz
-  sha256: 0000000000000000000000000000000000000000000000000000000000000000   # TODO: the 0.2.0 sdist's hash
+  sha256: e85fc84cda1fbd07b6e9e490dfe865d0ec8e5b5de2dfe3608f5f2561dda156bc
 
 build:
   noarch: python

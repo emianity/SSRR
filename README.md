@@ -20,17 +20,18 @@ harmony that goes on unchanged), which otherwise looks like repetition.
 ssrr.py             the measure, plus the CLI: score MIDI files, calibrate thresholds
 ssrr_reference.py   compare scores with real performances of the same duration (e.g. MAESTRO)
 ssrr_plot.py        draw the self-similarity matrix with the repeats and static blocks it finds
+ssrr_markers.py     mark the repeats and static blocks it finds as MIDI markers, in copies of MIDI files
 tests/test_ssrr.py  sanity checks on synthetic pieces
 ```
 
 ## Installation
 
 ```bash
-pip install ssrr-midi               # numpy, pandas, torch, pretty_midi, matplotlib
+pip install ssrr-midi               # numpy, pandas, torch, pretty_midi, mido, matplotlib
 ```
 
-This installs the module `ssrr` and three commands: `ssrr` (the same as `python ssrr.py` below), `ssrr-reference`
-and `ssrr-plot`. From a clone of this repository, use `pip install .` instead, or `pip install -e ".[test]"` to work
+This installs the module `ssrr` and four commands: `ssrr` (the same as `python ssrr.py` below), `ssrr-reference`,
+`ssrr-plot` and `ssrr-markers`. From a clone of this repository, use `pip install .` instead, or `pip install -e ".[test]"` to work
 on the code and run the tests. The scripts also run without installing: `pip install -r requirements.txt`, then
 `python ssrr.py ...`.
 
@@ -99,13 +100,15 @@ A frame with no onset within reach of the window is left out of all measures, so
 repetition. The features keep the octave. Pitch-class (chroma) features, common in audio, matched unrelated tonal
 pieces too readily.
 
-**Self-similarity.** For each transposition *k* ∈ {−6, …, 5} semitones, $S^{(k)}_{ij} = \mathbf{x}_i^\top
+**Self-similarity.** For each transposition *k* ∈ {−6, …, 5} semitones, $S_k(i,j) = \mathbf{x}_i^\top
 \mathbf{P}_k \mathbf{x}_j$ is the cosine similarity between frame *i* and frame *j* shifted by *k* semitones
-(Müller & Clausen 2007; Goto 2006). Each matrix is averaged along paths of *L* frames centred on (*i*, *j*). The slopes
-*s* ∈ {0.66, 0.8, 1, 1.25, 1.5} let two occurrences differ in tempo by up to 1.5×:
+(Müller & Clausen 2007; Goto 2006). Each matrix is averaged along paths of *L* frames centred on (*i*, *j*): at each
+step, *i* moves one frame and *j* moves *s* frames (rounded). The slopes *s* ∈ {0.66, 0.8, 1, 1.25, 1.5} let two
+occurrences differ in tempo by up to 1.5×, and the best one is kept:
 
-$$D^{(k)}_{ij} = \max_s \frac{1}{L} \sum_{l=-L/2}^{L/2-1} S^{(k)}_{i+l,\; j+\mathrm{round}(sl)}, \qquad
-A^{(k)}_{ij} = \max_s \frac{1}{L} \sum_{l=-L/2}^{L/2-1} S^{(k)}_{i+l,\; j-\mathrm{round}(sl)}.$$
+$$D_k(i,j) = \max_s \frac{1}{L} \sum_{l=-L/2}^{L/2-1} S_k\big(i+l, j+\mathrm{round}(sl)\big)$$
+
+$$A_k(i,j) = \max_s \frac{1}{L} \sum_{l=-L/2}^{L/2-1} S_k\big(i+l, j-\mathrm{round}(sl)\big)$$
 
 $D$ follows the diagonal (both passages forward in time). $A$ follows the anti-diagonal (one passage reversed).
 There are two path lengths: *L* = 32 frames (8 s, phrase) and *L* = 16 frames (4 s, motif).
@@ -114,14 +117,14 @@ There are two path lengths: *L* = 32 frames (8 s, phrase) and *L* = 16 frames (4
 unchanging material, such as one texture on one harmony or a passage confined to one register, resembles itself in
 any order: it is similar in both directions. SSRR therefore uses two quantities:
 
-- the line contrast $E_{ij} = \max_k (D^{(k)}_{ij} - A^{(k)}_{ij})$;
-- the static similarity $B_{ij} = \max_k \min(D^{(k)}_{ij}, A^{(k)}_{ij})$.
+- the line contrast $E(i,j) = \max_k \big(D_k(i,j) - A_k(i,j)\big)$;
+- the static similarity $B(i,j) = \max_k \min\big(D_k(i,j), A_k(i,j)\big)$.
 
 Frame *i* **repeats earlier material** at lag *i − j* when all three conditions hold:
 
 - the two paths do not overlap (*j* ≤ *i − L*);
-- $E_{ij} > \tau$;
-- the pair is not inside a static block, that is, $B_{ij} \le \tau_s$ at both path lengths.
+- $E(i,j) > \tau$;
+- the pair is not inside a static block, that is, $B(i,j) \le \tau_s$ at both path lengths.
 
 Every lag at which a frame repeats is kept. A passage heard a third time can therefore match both earlier
 occurrences, and a short repeat does not hide a longer one that overlaps it.
@@ -191,6 +194,117 @@ The script writes these files to `--out`:
 
 To score whole reference pieces instead, run `ssrr.py score` on their folder.
 
+## Marking sections in MIDI files
+
+`ssrr_markers.py` writes what the phrase path finds into copies of MIDI files, as MIDI marker events. DAWs such as
+Reaper, Logic and Cubase show them on the timeline; MuseScore ignores them. In Logic, open the file (File > Open):
+markers are global data, which an import into an existing project leaves out.
+
+```bash
+python ssrr_markers.py /data/maestro-v3.0.0 --out /data/maestro-v3.0.0-ssrr --procs 64 --long_procs 24
+```
+
+Every MIDI file under the input folder (searched recursively) is copied to the same relative path under `--out`. The
+input is never changed: `--out` must neither lie inside it nor contain it. The input's top-level non-MIDI files,
+except a `sections.csv`, are copied too (for MAESTRO: the CSV, JSON, LICENSE and README), so the output can be used
+as the dataset itself.
+
+With the package installed, the same command is `ssrr-markers`.
+
+**What each copy gets.** The first track receives:
+
+- a text event at 0 s with the piece's phrase scores, e.g.
+  `SSRR phrase: repetition 39.3% (40.8% with static blocks), long 0.0% (31.0%), static 16.9%`. The first numbers
+  are `phrase_cover` and `phrase_long`, as `ssrr.py score` reports them; the numbers in brackets are the same
+  measures with static blocks included (`orig_phrase_cover`, `orig_phrase_long`), which the sections follow;
+- a marker at the start of every section. The sections follow one another without gaps and cover the whole piece.
+  Every marker starts with `SSRR `, which tells it apart from the file's own markers.
+
+| Marker | Section |
+|---|---|
+| `SSRR Repeat of 0:05-0:20` | A long repeat, as `orig_phrase_long` counts it: a chain of at least 8 s of frames that repeat earlier material, whose lag moves by at most 0.5 s from one frame to the next. The marker names the earlier passage (m:ss–m:ss). When the passage repeats several earlier occurrences, up to three are named and `(+N more)` counts the rest. |
+| `SSRR Repeat of 0:03-0:15 (-3)` | A transposed repeat: here the passage of 0:03–0:15 comes back 3 semitones lower. `(+3)` would be 3 semitones higher. |
+| `SSRR Static` | At least 8 s inside a static block that is not part of a repeat. |
+| `SSRR Other` | Everything else: new material, and repeats too short or too unsteady to count as long. |
+
+Rules for drawing the sections:
+
+- Matches inside static blocks count. `phrase_cover` and `phrase_long` leave them out, so that a figure looping in
+  place does not count as repetition. But a passage made of such figures (an arpeggio held over each chord, say)
+  that comes back later is still a repeat, and is marked as one. For example, a performance of Chopin's Étude
+  Op. 10 No. 8 (`2014/MIDI-UNPROCESSED_16-18_R1_2014_MID--AUDIO_18_R1_2014_wav--3.midi`) has `phrase_long` 0.0%
+  but `orig_phrase_long` 31.0%. It gets Repeat sections at 0:26, 0:46 and 1:33.
+- A repeat's transposition is the one (from −6 to +5 semitones) of its best match at each frame. Where it changes
+  for at least 8 s, the repeat is cut into two sections; a shorter change does not cut it.
+- Pieces of one repeat less than 8 s apart, at the same transposition and at lags within 2 s of each other, are
+  joined: a repeat broken by a short dropout stays one.
+- A new Repeat section starts wherever another repeat begins. Starts within 4 s of each other count as one. Each
+  earlier passage therefore lies before the marker that names it.
+- Where a repeat and a static block overlap, the repeat wins.
+- An earlier passage shorter than 2 s is not named when a longer one is. This is the end of a repeat that stops
+  just after the section starts.
+- An Other stretch shorter than 2 s joins the section before it, so static blocks less than 2 s apart become one
+  Static section.
+
+No other event is changed. Each copy is checked to have the same notes as its original, and no marker goes past the
+file's last event, so the length is unchanged too. A file that already carries SSRR markers (from a marked copy used
+as input) gets them replaced, not doubled. The file's own markers are always kept.
+
+The sections show the repetition SSRR finds; they are not a formal analysis. They carry no A/B labels, and repeats
+shorter than 8 s are not marked.
+
+**`sections.csv`.** `--out` also gets `sections.csv`, with one row per file:
+
+| Column | Content |
+|---|---|
+| `midi_filename` | Path relative to the input folder, as in MAESTRO's CSV. |
+| `seconds`, `phrase_cover`, `phrase_long`, `phrase_static`, `orig_phrase_cover`, `orig_phrase_long`, `thresholds` | As in `ssrr.py score`. |
+| `repeats`, `statics` | Number of Repeat and Static sections. |
+| `sections` | JSON list of `{"start", "end", "kind", "earlier": [[start, end, transposition], ...]}`, in seconds and semitones. `earlier` lists every earlier passage, not only the three a marker names. |
+| `rules` | The version of the marking rules (currently `2`). |
+
+`sections.csv` describes the files as they are marked now. A rerun under the same thresholds and rules skips the
+files it lists (if they are still there), so an interrupted run resumes. Each file holds the markers of one run, so
+a run under other `--thresholds`, or by a version of `ssrr_markers.py` with other rules, marks every file again.
+To mark every file again under the same thresholds and rules, delete `sections.csv`.
+
+**Long files.** Memory grows with the square of the duration. The longest MAESTRO performance (44 minutes) needs
+about 7 minutes and 7.1 GB on one thread. Files longer than `--long_seconds` (1200 s) therefore run first, with
+`--long_procs` workers. Their durations come from `maestro-v3.0.0.csv` when the input folder has one; otherwise
+every file runs with `--procs`.
+
+### Result on MAESTRO v3.0.0
+
+These figures come from the first version of the rules (`rules` 1): static blocks were left out and transpositions
+were not marked. Under the current rules, more passages are marked as Repeat (and fewer as Static or Other), and the
+Bach example below may change.
+
+All 1276 performances (198 hours) were marked in 20 to 45 minutes with the command above, depending on the load of
+the shared 96-core server:
+
+| Section | Count | Median length | Share of the time |
+|---|---|---|---|
+| Repeat | 7963 | 12.5 s | 17.9% |
+| Static | 2639 | 21.0 s | 9.9% |
+| Other | 8891 | 33.3 s | 72.2% |
+
+- **Repeats per performance:** median 4, maximum 54; 179 performances have none.
+- **Earlier passages:** 69% of Repeat sections (5472) name one, and the rest name two or more.
+- **Mean `phrase_cover`:** 39.3% (SD 14.9), in line with the 112 whole performances above (40.7%).
+
+Repeat sections take up about as much time as `phrase_long` (mean 16.3%), not `phrase_cover`; a little more,
+because pieces of one repeat are joined across short dropouts. The remaining repeating frames belong to repeats
+shorter than 8 s, which stay in Other.
+
+For example, `2014/MIDI-UNPROCESSED_16-18_R1_2014_MID--AUDIO_16_R1_2014_wav--1.midi` is Bach's Prelude and Fugue in
+C major, BWV 846 (239 s). It gets the text `SSRR phrase: repetition 33.5%, long 18.1%, static 9.4%` and three markers:
+
+```
+0:00  SSRR Other
+1:22  SSRR Repeat of 0:19-1:02
+2:03  SSRR Other
+```
+
 ## Python API
 
 ```python
@@ -230,6 +344,9 @@ tuples, without writing MIDI.
 `python ssrr_plot.py FILE [FILE ...]`: `--labels`, `--path phrase|motif`, `--thresholds`, `--out` (writes `.png`
 and `.pdf`).
 
+`python ssrr_markers.py INPUT --out DIR`: `--procs` (half the CPUs), `--long_procs` (default: `--procs`),
+`--long_seconds 1200`, `--thresholds`.
+
 ## Runtime and memory
 
 Measured on one CPU thread:
@@ -266,7 +383,16 @@ The tests build synthetic pieces and check that:
 - a held texture is static, not repetition;
 - a looped ostinato counts as repetition only when static blocks are included;
 - `--start` and `--crop` behave as documented;
-- the CLI resumes from its CSV.
+- the CLI resumes from its CSV;
+- `ssrr_markers.py`:
+  - marks a repeat where it starts and names the passage it repeats, also when the repeat's band of lags merges and
+    splits;
+  - names a transposed repeat with its transposition, and cuts a repeat where the transposition changes;
+  - marks a repeat made of static blocks, which `phrase_long` leaves out;
+  - leaves the notes, the input and the file's own markers unchanged, also when `--out` contains the input or links
+    into it;
+  - places markers by the tempo that plays when several tempo changes share a tick;
+  - marks files again when they are missing or were marked under other thresholds or rules.
 
 ## References
 

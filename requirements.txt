@@ -2,4 +2,5 @@ numpy
 pandas
 torch
 pretty_midi
+mido
 matplotlib

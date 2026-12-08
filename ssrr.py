@@ -103,23 +103,31 @@ def transpose(Y, k):
     return out
 
 
-def enhanced_ssm(X, Y, L):
+def enhanced_ssm(X, Y, L, shift=False):
     """Line contrast and static similarity of X's frames (rows) to Y's (columns), each the max over
-    transpositions, and the raw untransposed similarity.
+    transpositions, and the raw untransposed similarity; with ``shift``, also the transposition each cell's line
+    contrast comes from (int8, semitones that Y's frame is shifted by: +3 when X's passage is 3 semitones higher).
 
     line = enhanced along the diagonal minus enhanced along the anti-diagonal: high where one passage follows
     the other in order, near 0 inside a block, where a stretch of unchanging material looks like itself in
     any order. static = the smaller of the two: high only inside such a block."""
     X, Y = torch.from_numpy(X), torch.from_numpy(Y)
-    line, static, raw = None, None, None
+    line, static, raw, best = None, None, None, None
     for k in SHIFTS:
         S = X @ transpose(Y, k).T
         if k == 0:
             raw = S.clone()
         D, A = enhance(S, L, 1), enhance(S, L, -1)
-        line = D - A if line is None else torch.maximum(line, D - A)
+        C = D - A
+        if line is None:
+            line = C
+            best = torch.full(line.shape, k, dtype=torch.int8) if shift else None
+        else:
+            if shift:
+                best[C > line] = k                      # the first transposition reaching the maximum
+            line = torch.maximum(line, C)
         static = torch.minimum(D, A) if static is None else torch.maximum(static, torch.minimum(D, A))
-    return line, static, raw
+    return (line, static, raw, best) if shift else (line, static, raw)
 
 
 def near(a, b, tol):
@@ -209,11 +217,12 @@ def repetition_stats(E, Es, raw, live, L, tau_line, tau_static, start=0, exclude
     return stats, (raw.numpy(), E.numpy(), R.numpy(), (Es > tau_static).numpy() & earlier.numpy()), best.numpy()
 
 
-def path_matrices(notes, t_end, paths=None):
-    """Features once, then (E, Es, raw) per path length, and the union over paths of the block pairs."""
+def path_matrices(notes, t_end, paths=None, shift=()):
+    """Features once, then (E, Es, raw) per path length -- (E, Es, raw, transposition) for the paths named in
+    ``shift`` (see enhanced_ssm) -- and the union over paths of the block pairs."""
     paths = paths or PATHS
     X, live = features(notes, t_end=t_end)
-    mats = {name: enhanced_ssm(X, X, L) for name, (L, _, _) in paths.items()}
+    mats = {name: enhanced_ssm(X, X, L, shift=name in shift) for name, (L, _, _) in paths.items()}
     block = None
     for name, (_, _, tau_static) in paths.items():
         b = mats[name][1] > tau_static

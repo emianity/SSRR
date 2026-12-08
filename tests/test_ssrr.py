@@ -1,8 +1,10 @@
 """Sanity checks of SSRR on synthetic pieces. Run with ``python -m pytest tests`` or ``python tests/test_ssrr.py``.
 
 With SSRR_TEST_INSTALLED=1 they test the installed package instead of this checkout: ssrr is imported from where it
-is installed, and the commands ssrr, ssrr-reference and ssrr-plot are run. Run them from outside the checkout:
+is installed, and the commands ssrr, ssrr-reference, ssrr-plot and ssrr-markers are run. Run them from outside the
+checkout:
 ``cd /tmp && SSRR_TEST_INSTALLED=1 python -m pytest /path/to/SSRR/tests``."""
+import json
 import os
 import re
 import shutil
@@ -48,6 +50,11 @@ def shifted(notes, dt):
     return [(t + dt, p, v) for t, p, v in notes]
 
 
+def transposed(notes, dt, k, t0=0.0, t1=float("inf")):
+    """The notes from t0 to t1, dt later and k semitones higher."""
+    return [(t + dt, p + k, v) for t, p, v in notes if t0 <= t < t1]
+
+
 A = passage(np.random.default_rng(0), 40)
 B = passage(np.random.default_rng(1), 40, 40)
 
@@ -86,6 +93,16 @@ def test_ostinato_counts_only_with_static_blocks_included():
     s = ssrr.score_notes([(k + t, p, 70) for k in range(60) for t, p in fig])
     assert s["orig_phrase_cover"] > 0.7 and s["phrase_cover"] < s["orig_phrase_cover"] - 0.4
     assert s["phrase_static"] > 0.8
+
+
+def test_transposition_of_each_match():
+    X, _ = ssrr.features(A + transposed(A, 40, 3), t_end=81.0)
+    L = ssrr.PATHS["phrase"][0]
+    plain = ssrr.enhanced_ssm(X, X, L)
+    *same, best = ssrr.enhanced_ssm(X, X, L, shift=True)
+    assert all(np.array_equal(a.numpy(), b.numpy()) for a, b in zip(plain, same))      # the scores do not change
+    best = best.numpy()
+    assert np.mean([best[f, f - 160] == 3 for f in range(170, 315)]) > 0.9       # 3 semitones higher, 40 s later
 
 
 def test_start_scores_only_the_continuation():
@@ -240,6 +257,258 @@ def test_plot_draws_one_panel_per_file():
         assert all(os.path.getsize(os.path.join(d, f"ssm.{ext}")) > 0 for ext in ("png", "pdf"))
         cover = dict(re.findall(r"^(\S+): .*?phrase cover ([\d.]+)%", r.stdout, re.M))
         assert 45 < float(cover["a.mid"]) <= 55 and float(cover["b.mid"]) < 2, r.stdout
+
+
+def meta_texts(path):
+    """[(seconds, type, text)] of the text and marker events of a MIDI file."""
+    import mido
+    t, out = 0.0, []
+    for msg in mido.MidiFile(path):
+        t += msg.time
+        if msg.type in ("text", "marker"):
+            out.append((t, msg.type, msg.text))
+    return out
+
+
+def test_markers_join_static_blocks_split_by_a_short_gap():
+    import ssrr_markers
+    T, L = 200, 32
+    R, St = np.zeros((T, T), bool), np.zeros((T, T), bool)
+    for a, b in ((40, 80), (84, 130)):          # two static blocks 0.75 s apart, each matching the frame before it
+        St[a:b, a - 1] = True
+    secs = ssrr_markers.find_sections(R, St, L)
+    assert [(a, b, k) for a, b, k, _ in secs] == [(0, 39, "Other"), (39, 130, "Static"), (130, 200, "Other")]
+
+
+def test_markers_cli_marks_a_repeat_and_keeps_the_notes():
+    import pandas as pd
+    with tempfile.TemporaryDirectory() as d:
+        src, out = os.path.join(d, "midi"), os.path.join(d, "marked")
+        files = {"repeat.mid": A + shifted(A, 40), os.path.join("sub", "random.mid"): sorted(A + B)}
+        for f, notes in files.items():
+            write_midi(os.path.join(src, f), notes)
+        with open(os.path.join(src, "info.csv"), "w") as fh:
+            fh.write("midi_filename\nrepeat.mid\n")
+        before = {f: open(os.path.join(src, f), "rb").read() for f in files}
+        cmd = [*command("ssrr_markers"), src, "--out", out, "--procs", "2"]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+
+        for f in files:
+            assert open(os.path.join(src, f), "rb").read() == before[f]        # the input is not changed
+            assert ssrr.midi_notes(os.path.join(out, f)) == ssrr.midi_notes(os.path.join(src, f))
+        assert open(os.path.join(out, "info.csv")).read() == "midi_filename\nrepeat.mid\n"
+        # the second 40 s repeat the first: one Repeat section from about 40 s, naming about 0:00-0:40
+        rep = meta_texts(os.path.join(out, "repeat.mid"))
+        assert rep[0][1] == "text" and re.fullmatch(r"SSRR phrase: repetition [\d.]+% \([\d.]+% with static blocks\), "
+                                                    r"long [\d.]+% \([\d.]+%\), static [\d.]+%", rep[0][2]), rep
+        kinds = [(t, text) for t, typ, text in rep if typ == "marker"]
+        assert kinds[0] == (0.0, "SSRR Other") and len(kinds) == 2, kinds
+        t, text = kinds[1]
+        a, b = re.fullmatch(r"SSRR Repeat of 0:(\d\d)-0:(\d\d)", text).groups()
+        assert 38 <= t <= 44 and int(a) <= 4 and int(b) >= 36, kinds
+        assert all(text == "SSRR Other" for _, typ, text in meta_texts(os.path.join(out, "sub", "random.mid"))
+                   if typ == "marker")
+        df = pd.read_csv(os.path.join(out, "sections.csv")).set_index("midi_filename")
+        names = [f.replace(os.sep, "/") for f in files]         # sections.csv writes / on Windows too
+        assert sorted(df.index) == sorted(names) and df.repeats.to_dict() == {f: int(f == "repeat.mid") for f in names}
+        assert df.orig_phrase_long["repeat.mid"] > 0.45 and df.rules.astype(str).tolist() == ["2", "2"]
+        (earlier,) = [s["earlier"] for s in json.loads(df.sections["repeat.mid"]) if s["kind"] == "Repeat"]
+        assert len(earlier) == 1 and earlier[0][1] - earlier[0][0] > 36 and earlier[0][2] == 0, earlier
+
+        r = subprocess.run(cmd, capture_output=True, text=True, check=True)     # resumes: nothing left to do
+        assert "0 to score" in r.stderr, r.stderr
+        os.remove(os.path.join(out, "repeat.mid"))                              # a listed file that is gone
+        r = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        assert "1 to score" in r.stderr and os.path.exists(os.path.join(out, "repeat.mid")), r.stderr
+        r = subprocess.run([*command("ssrr_markers"), src, "--out", os.path.join(src, "marked")],
+                           capture_output=True, text=True)
+        assert r.returncode != 0 and "outside the input" in r.stderr, r.stderr
+
+
+def test_markers_follow_a_repeat_through_merging_lag_bands():
+    import ssrr_markers
+    T, L = 140, 32
+    R, St = np.zeros((T, T), bool), np.zeros((T, T), bool)
+    for f in range(64, 104):
+        R[f, f - 64] = True                     # 40 frames (10 s) at lag 64 ...
+    for f, lag in ((80, 60), (81, 60), (82, 60), (81, 62)):
+        R[f, f - lag] = True                    # ... with lag 60 beside it for 3 frames, and lag 62 between the two
+    secs = [tuple(s) for s in ssrr_markers.find_sections(R, St, L)]
+    assert secs == [(0, 64, "Other", []), (64, 104, "Repeat", [[0, 40, 0]]), (104, 140, "Other", [])], secs
+
+
+def test_markers_name_no_scrap_beside_a_longer_passage():
+    import ssrr_markers
+    T, L = 200, 32
+    R, St = np.zeros((T, T), bool), np.zeros((T, T), bool)
+    for f in range(64, 104):
+        R[f, f - 64] = True                     # a repeat of 0:00-0:10 from 0:16 to 0:26 ...
+    for f in range(100, 200):
+        R[f, f - 60] = True                     # ... and one of 0:10-0:35 from 0:25, 1 s before the first ends
+    secs = [tuple(s) for s in ssrr_markers.find_sections(R, St, L)]
+    assert secs == [(0, 64, "Other", []), (64, 100, "Repeat", [[0, 36, 0]]), (100, 200, "Repeat", [[40, 140, 0]])], secs
+
+
+def sections_of(notes):
+    import ssrr_markers
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "piece.mid")
+        write_midi(path, notes)
+        st, _, secs, _ = ssrr_markers.analyze(path, ssrr.PATHS)
+    return st, [(a, b, kind, src, ssrr_markers.marker_text(kind, src)) for a, b, kind, src in secs]
+
+
+def test_markers_name_a_transposed_repeat():
+    import ssrr_markers
+    _, secs = sections_of(A + transposed(A, 40, 3))
+    assert [s[2] for s in secs] == ["Other", "Repeat"], secs
+    a, b, _, src, text = secs[1]
+    assert abs(a - 160) <= 4 and [k for _, _, k in src] == [3], secs
+    assert re.fullmatch(r"SSRR Repeat of 0:0\d-0:4\d \(\+3\)", text), text
+    text = ssrr_markers.marker_text("Repeat", [[0, 160, -3], [200, 240, 0]])
+    assert text == "SSRR Repeat of 0:00-0:40 (-3), 0:50-1:00", text
+
+
+def test_markers_cut_a_repeat_where_its_transposition_changes():
+    import ssrr_markers
+    # the second 40 s repeat the first, its second half 5 semitones higher: one line of repeats, two sections
+    _, secs = sections_of(A + transposed(A, 40, 0, 0, 20) + transposed(A, 40, 5, 20))
+    assert [s[2] for s in secs] == ["Other", "Repeat", "Repeat"], secs
+    (a1, _, _, src1, _), (a2, _, _, src2, text) = secs[1:]
+    assert abs(a1 - 160) <= 4 and abs(a2 - 240) <= 4, secs
+    assert [k for _, _, k in src1] == [0] and [k for _, _, k in src2] == [5], secs
+    assert text.startswith("SSRR Repeat of 0:2") and text.endswith(" (+5)"), text
+    # a transposition lasting less than MIN_SHIFT_S (32 frames) joins its longer neighbour
+    runs = ssrr_markers.shift_runs([0] * 40 + [2] * 3 + [0] * 20 + [4] * 40 + [1] * 10, 32)
+    assert runs == [(0, 0, 62), (4, 63, 112)], runs
+
+
+def test_markers_mark_a_repeat_inside_static_blocks():
+    # an arpeggio over four chords of 6 s each, then other material, then the arpeggio again: every chord is a
+    # static block, so without them the return has no long repeat; with them, it is one Repeat section
+    chords = [(60, 64, 67), (57, 60, 64), (53, 57, 60), (55, 59, 62)]
+    arp = [(6 * c + r + 0.2 * n, p, 70) for c, (x, y, z) in enumerate(chords) for r in range(6)
+           for n, p in enumerate((x, y, z, x + 12, z))]
+    st, secs = sections_of(arp + passage(np.random.default_rng(5), 20, 24) + shifted(arp, 44))
+    assert st["long"] == 0 and st["static"] > 0.3, st
+    assert [s[2] for s in secs] == ["Other", "Repeat"], secs
+    a, b, _, src, _ = secs[1]
+    assert abs(a - 176) <= 8 and len(src) == 1 and src[0][0] <= 4 and src[0][1] >= 88 and src[0][2] == 0, secs
+
+
+def test_markers_never_write_into_the_input():
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "data", "input")
+        write_midi(os.path.join(src, "piece.mid"), A + shifted(A, 40))
+        write_midi(os.path.join(src, "input", "piece.mid"), sorted(A + B))      # would be written to src/piece.mid
+        files = [os.path.join(src, "piece.mid"), os.path.join(src, "input", "piece.mid")]
+        before = [open(f, "rb").read() for f in files]
+        r = subprocess.run([*command("ssrr_markers"), src, "--out", os.path.join(d, "data")],
+                           capture_output=True, text=True)
+        assert r.returncode != 0 and "must not contain it" in r.stderr, r.stderr
+        out = os.path.join(d, "out")                # a link in --out that leads into the input
+        os.makedirs(out)
+        try:
+            os.symlink(os.path.join(src, "input"), os.path.join(out, "input"), target_is_directory=True)
+            linked = True
+        except OSError:                             # Windows, without the right to create links: not tested there
+            linked = False
+        if linked:
+            r = subprocess.run([*command("ssrr_markers"), src, "--out", out, "--procs", "1"],
+                               capture_output=True, text=True)
+            assert r.returncode != 0 and "lies in the input folder" in r.stderr, r.stderr
+        assert [open(f, "rb").read() for f in files] == before
+
+
+def test_markers_rerun_under_other_thresholds_or_rules_marks_the_files_again():
+    import pandas as pd
+    with tempfile.TemporaryDirectory() as d:
+        src, out = os.path.join(d, "midi"), os.path.join(d, "marked")
+        write_midi(os.path.join(src, "repeat.mid"), A + shifted(A, 40))
+        cmd = [*command("ssrr_markers"), src, "--out", out, "--procs", "1"]
+        strict = ["--thresholds", strict_thresholds(d)]
+        for extra, repeats in (([], 1), (strict, 0), ([], 1)):        # thresholds A, B, then A again
+            r = subprocess.run(cmd + extra, capture_output=True, text=True, check=True)
+            texts = meta_texts(os.path.join(out, "repeat.mid"))
+            assert sum(text.startswith("SSRR Repeat of") for _, _, text in texts) == repeats, (extra, texts, r.stderr)
+        df = pd.read_csv(os.path.join(out, "sections.csv"))
+        assert df.thresholds.tolist() == [ssrr.thresholds_id(ssrr.PATHS)]
+        old = df.drop(columns="rules")                                                      # the first rules' ledger
+        for rows in (old, old.iloc[:0]):                    # with its row, or only its header (no file listed)
+            rows.to_csv(os.path.join(out, "sections.csv"), index=False)
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            assert r.returncode == 0 and "1 to score" in r.stderr, r.stderr
+            assert pd.read_csv(os.path.join(out, "sections.csv")).rules.astype(str).tolist() == ["2"]
+
+
+def add_markers(path, marks):
+    """Add markers [(seconds, text)] to the first track of a MIDI file written by pretty_midi (120 bpm)."""
+    import mido
+    mid = mido.MidiFile(path)
+    t, events = 0, []
+    for msg in mid.tracks[0]:
+        t += msg.time
+        events.append((t, msg))
+    end = events.pop()                                       # end_of_track
+    events += [(int(round(mido.second2tick(s, mid.ticks_per_beat, 500000))), mido.MetaMessage("marker", text=m))
+               for s, m in marks]
+    events.sort(key=lambda e: e[0])
+    events.append((max(end[0], events[-1][0]), end[1]))
+    track, prev = mido.MidiTrack(), 0
+    for t, msg in events:
+        track.append(msg.copy(time=t - prev))
+        prev = t
+    mid.tracks[0] = track
+    mid.save(path)
+
+
+def test_markers_mark_a_marked_copy_afresh():
+    with tempfile.TemporaryDirectory() as d:
+        src, out, again = (os.path.join(d, x) for x in ("midi", "marked", "again"))
+        write_midi(os.path.join(src, "repeat.mid"), A + shifted(A, 40))
+        own = [(5.0, "Static"), (10.0, "Other"), (20.0, "Verse")]      # the file's own markers, two named like ours
+        add_markers(os.path.join(src, "repeat.mid"), own)
+        subprocess.run([*command("ssrr_markers"), src, "--out", out, "--procs", "1"],
+                       capture_output=True, text=True, check=True)
+        r = subprocess.run([*command("ssrr_markers"), out, "--out", again, "--procs", "1"],
+                           capture_output=True, text=True, check=True)
+        assert "1 to score" in r.stderr, r.stderr          # out's sections.csv is not taken over
+        first, second = (meta_texts(os.path.join(x, "repeat.mid")) for x in (out, again))
+        assert second == first                               # the SSRR text and markers replaced, not doubled
+        kept = [(round(t, 3), text) for t, typ, text in second if typ == "marker" and not text.startswith("SSRR ")]
+        assert kept == own, second
+
+
+def test_markers_follow_the_last_of_simultaneous_tempo_changes():
+    import mido
+    import ssrr_markers
+    mid = mido.MidiFile(ticks_per_beat=480)
+    mid.tracks.append(mido.MidiTrack([mido.MetaMessage("set_tempo", tempo=1000000),
+                                      mido.MetaMessage("set_tempo", tempo=500000),     # this one plays
+                                      mido.MetaMessage("end_of_track", time=9600)]))
+    tick = ssrr_markers.seconds_to_tick(mid)
+    assert tick(4.0) == 3840                                 # 8 beats at 0.5 s
+    mid.tracks[0].insert(2, mido.MetaMessage("marker", text="x", time=tick(4.0)))
+    mid.tracks[0][-1].time -= tick(4.0)
+    t = 0.0
+    for msg in mid:                                          # where playback puts it
+        t += msg.time
+        if msg.type == "marker":
+            break
+    assert abs(t - 4.0) < 1e-9
+
+
+def test_markers_accept_input_and_output_on_different_drives():
+    import ntpath
+    import ssrr_markers
+    real = ssrr_markers.os.path.commonpath
+    ssrr_markers.os.path.commonpath = ntpath.commonpath      # Windows paths, here
+    try:
+        assert not ssrr_markers.inside("E:\\marked", "D:\\maestro")
+        assert ssrr_markers.inside("D:\\maestro\\2004", "D:\\maestro")
+    finally:
+        ssrr_markers.os.path.commonpath = real
 
 
 if __name__ == "__main__":

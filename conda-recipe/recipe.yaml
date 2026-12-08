@@ -1,13 +1,15 @@
-# Draft conda-forge recipe (v1 format, built with rattler-build). This repository does not use it. Once ssrr-midi
-# 0.1.0 is on PyPI:
-#   1. set sha256 below to the sdist's hash (pypi.org/project/ssrr-midi/#files, "view hashes" of the .tar.gz);
-#   2. fork https://github.com/conda-forge/staged-recipes, add this file as recipes/ssrr-midi/recipe.yaml, and open
-#      a pull request. After it is merged, the recipe lives in the ssrr-midi-feedstock repository, and a bot opens a
-#      pull request there for every new PyPI release.
+# Draft conda-forge recipe (v1 format, built with rattler-build). This repository does not use it. Once a version
+# of ssrr-midi is on PyPI:
+#   1. set version and sha256 below: the hash of that version's sdist (pypi.org/project/ssrr-midi/#files, "View
+#      details" of the .tar.gz);
+#   2. the first time: fork https://github.com/conda-forge/staged-recipes, add this file as
+#      recipes/ssrr-midi/recipe.yaml, and open a pull request. After it is merged, the recipe lives in the
+#      ssrr-midi-feedstock repository, and a bot opens a pull request there for every new PyPI release. The bot
+#      updates only version and sha256: add new commands (entry_points, tests) and dependencies to its pull request.
 schema_version: 1
 
 context:
-  version: "0.1.0"
+  version: "0.2.0"
 
 package:
   name: ssrr-midi
@@ -15,7 +17,7 @@ package:
 
 source:
   url: https://files.pythonhosted.org/packages/source/s/ssrr-midi/ssrr_midi-${{ version }}.tar.gz
-  sha256: e3772e394f0bf6ba9d5b6855ff42d8b0fc2aa0c6800f5908790d997ddd4f4cfd
+  sha256: 0000000000000000000000000000000000000000000000000000000000000000   # TODO: the 0.2.0 sdist's hash
 
 build:
   noarch: python
@@ -26,6 +28,7 @@ build:
       - ssrr = ssrr:main
       - ssrr-reference = ssrr_reference:main
       - ssrr-plot = ssrr_plot:main
+      - ssrr-markers = ssrr_markers:main
 
 requirements:
   host:
@@ -38,6 +41,7 @@ requirements:
     - pandas
     - pytorch
     - pretty_midi
+    - mido
     - matplotlib-base
 
 tests:
@@ -46,6 +50,7 @@ tests:
         - ssrr
         - ssrr_reference
         - ssrr_plot
+        - ssrr_markers
       python_version:
         - ${{ python_min }}.*
         - "*"
@@ -54,6 +59,7 @@ tests:
       - ssrr --help
       - ssrr-reference --help
       - ssrr-plot --help
+      - ssrr-markers --help
 
 about:
   homepage: https://github.com/emianity/SSRR

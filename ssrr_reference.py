@@ -21,9 +21,9 @@ sample among them: share of real excerpts strictly below it, in %). Per group: m
 real mean, how many samples lie above their real mean, and the median percentile.
 
 Real excerpts are cached in <out>/real.csv (and MIDI ends in <out>/reference_pieces.csv): a rerun, or a later run
-with more samples, scores only the excerpts it does not have yet. Every row records its reference folder and
-thresholds, so a run with another --reference or other --thresholds scores its own excerpts (and uses only the rows
-of SCORES under the same thresholds).
+with more samples, scores only the excerpts it does not have yet. Every row records its reference folder, thresholds
+and --gap, so a run with another --reference, other --thresholds or another --gap scores its own excerpts (and uses
+only the rows of SCORES under the same thresholds and gap).
 
 Outputs: <out>/{reference_pieces.csv, real.csv, per_sample.csv, summary.csv, summary.md}
 
@@ -98,8 +98,9 @@ def bin_of(seconds, width):
 
 
 def _real_job(job):
-    root, piece, length, paths = job
-    return dict(piece=piece, length=length, **ssrr.score_file(os.path.join(root, piece), crop=length, paths=paths),
+    root, piece, length, paths, gap = job
+    return dict(piece=piece, length=length,
+                **ssrr.score_file(os.path.join(root, piece), crop=length, paths=paths, gap=gap), gap=gap,
                 thresholds=ssrr.thresholds_id(paths), root=root)
 
 
@@ -116,6 +117,8 @@ def main():
     ap.add_argument("--seed", type=int, default=0, help="order of the reference performances")
     ap.add_argument("--procs", type=int, default=os.cpu_count() // 2 or 1)
     ap.add_argument("--thresholds", default=None, help="JSON from 'ssrr.py calibrate --out' (as used for the scores)")
+    ap.add_argument("--gap", type=float, default=ssrr.RETURN_GAP_S,
+                    help="the --gap of the scores to use, and to score the real excerpts with (default %(default)s)")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     paths = ssrr.load_thresholds(args.thresholds)
@@ -126,6 +129,11 @@ def main():
         gen = gen[gen.thresholds == ssrr.thresholds_id(paths)]
         if gen.empty:
             sys.exit(f"no scores in {args.scores} under these thresholds: pass the --thresholds used for the scores")
+    if "gap" not in gen:
+        sys.exit(f"{args.scores} was written by SSRR before 0.3.0, without return and restate: score the samples again")
+    gen = gen[np.isclose(gen.gap, args.gap)]
+    if gen.empty:
+        sys.exit(f"no scores in {args.scores} under --gap {args.gap:g}: pass the --gap used for the scores")
     if (gen["start"] != 0).any():
         sys.exit("scores with --start > 0 cover only part of each sample; score whole samples for the reference")
     gen = gen[gen.notes > 0].copy()
@@ -134,9 +142,14 @@ def main():
     root, order = reference_order(args.reference, args.min_seconds, args.seed, args.procs,
                                   os.path.join(args.out, "reference_pieces.csv"))
     pieces = {c: list(order[order.midi_end >= c].midi_filename.iloc[:args.real_pieces]) for c in sorted(gen.bin.unique())}
-    jobs = [(root, p, c, paths) for c, ps in pieces.items() if len(ps) >= args.min_real for p in ps]
-    key = (lambda j: (j.get("root"), j["piece"], round(j["length"], 6), j.get("thresholds")) if isinstance(j, dict)
-           else (j[0], j[1], round(j[2], 6), ssrr.thresholds_id(j[3])))
+    jobs = [(root, p, c, paths, args.gap) for c, ps in pieces.items() if len(ps) >= args.min_real for p in ps]
+
+    def key(j):                                 # a row from before --gap has none, and is never reused
+        if isinstance(j, dict):
+            gap = j.get("gap")
+            return (j.get("root"), j["piece"], round(j["length"], 6), j.get("thresholds"),
+                    None if gap is None or gap != gap else round(float(gap), 6))
+        return j[0], j[1], round(j[2], 6), ssrr.thresholds_id(j[3]), round(float(j[4]), 6)
     if jobs:
         real = ssrr.run_pool(_real_job, jobs, key, os.path.join(args.out, "real.csv"), args.procs, "real excerpts: ",
                              ids=("piece", "thresholds", "root"))
@@ -177,7 +190,8 @@ def main():
           + (f", {nb[0]:.0f}-{nb[-1]:.0f} s" if nb else "") + f"; {len(real)} excerpts). "
           "gen: mean ± SD (ddof=1) over the samples of a group; real: mean of the samples' real means; "
           ">real: samples above their real mean; pct: median percentile among the real excerpts. "
-          "loop is a share of the repeating frames, the others shares of the scored 0.25 s frames.", "",
+          "loop is a share of the repeating frames, the others shares of the scored 0.25 s frames. "
+          f"long = return (at least {args.gap:g} s of other music since the earlier passage) + restate.", "",
           "| Group | Samples | Seconds (median) | No real | " + " | ".join(
               f"{c} gen | real | >real | pct" for c in show) + " |",
           "|---|---|---|---|" + "---|" * (4 * len(show))]

@@ -5,12 +5,18 @@ Sections, on the phrase path (8 s), from the matches with static blocks included
 that repeats is marked as a repeat even where it also forms a static block. Each marker starts with "SSRR ", so
 that it is told apart from the file's own markers:
 
-  Repeat of a-b    a passage of at least 8 s that repeats earlier material: a chain of repeating frames at a steady
-                   lag. A path that half overlaps a repeat already matches, so the chain spans about the repeated
-                   passage itself. a-b (m:ss) is the earlier passage; several are listed when the passage repeats
-                   more than one earlier occurrence (passages under 2 s only when there is nothing longer). A
-                   transposed repeat says by how much: "0:03-0:15 (-3)" is that passage 3 semitones lower here. A
-                   repeat whose transposition changes for at least 8 s is cut there into two sections.
+  Return of a-b    a passage of at least 8 s that repeats earlier material after other music: a chain of repeating
+                   frames at a steady lag, at least --gap (8 s) after the earlier passage ends (A ... A). A path
+                   that half overlaps a repeat already matches, so the chain spans about the repeated passage itself.
+                   a-b (m:ss) is the earlier passage; several are listed when the passage repeats more than one
+                   earlier occurrence (passages under 2 s only when there is nothing longer). A transposed repeat
+                   says by how much: "0:03-0:15 (-3)" is that passage 3 semitones lower here. A repeat whose
+                   transposition changes for at least 8 s is cut there into two sections.
+  Restatement of a-b
+                   the same, nearer than --gap to the earlier passage: a passage played again straight away (A A),
+                   or a figure repeated back to back. A section is a Return when most of its frames return by the
+                   rule of phrase_return (frame by frame, a frame also restating something restates), otherwise a
+                   Restatement.
   Static           at least 8 s inside a static block and not in a repeat: one texture or harmony that goes on
                    unchanged. It starts where the block's first frame finds its earlier match (at most one path
                    back). Static blocks less than 2 s apart are one section.
@@ -51,11 +57,11 @@ SECTION_START_S = 4.0       # repeats starting this close together start one sec
 MAX_LISTED = 3              # earlier passages named in one marker (sections.csv keeps them all)
 MIN_SHIFT_S = 8.0           # a transposition lasting less than this inside a repeat does not cut it
 MIN_SOURCE_S = 2.0          # an earlier passage shorter than this is not named beside longer ones
-RULES = "2"                 # the version of these rules: files marked under other rules are marked again
+RULES = "3"                 # the version of these rules: files marked under other rules are marked again
 LEDGER = "sections.csv"     # in --out: one row per marked file, as it is marked now
 OWN_TEXT = "SSRR phrase:"   # the text event this script writes
 PREFIX = "SSRR "            # starts every marker it writes, so a rerun on a marked copy finds them
-OWN_MARKER = re.compile(r"SSRR (Static|Other|Repeat of .*)")
+OWN_MARKER = re.compile(r"SSRR (Static|Other|Repeat of .*|Return of .*|Restatement of .*)")   # rules 2 wrote Repeat
 
 
 def links(cur, prev, tol=2):
@@ -167,11 +173,16 @@ def runs(mask):
     return list(zip(np.nonzero(d == 1)[0], np.nonzero(d == -1)[0]))
 
 
-def find_sections(R, St, L, E=None, K=None):
+def find_sections(R, St, L, E=None, K=None, gap=ssrr.RETURN_GAP_S):
     """Sections of a piece from its repeat matrix R, its static pairs St, and optionally its line contrast E and
-    transpositions K: [(start, end, kind, [[a, b, transposition], ...])] in frames, end exclusive; the triples are
-    the earlier passages of a repeat."""
+    transpositions K: [(start, end, kind, [[a, b, transposition, gap], ...])] in frames, end exclusive; the entries
+    are the earlier passages of a Return or Restatement, gap the music between the end of the earlier passage and
+    the start of the repeat along that line (lag - line length; negative where the two overlap, as in a figure
+    repeated back to back). Where near-duplicate earlier passages merge into one, its gap is the smallest of
+    theirs."""
     T = len(R)
+    _, lags, fwd, bwd = ssrr.line_chains(R)
+    long, ret, _ = ssrr.line_kinds(lags, fwd, bwd, gap)
     static = St.any(1)
     min_chain = int(ssrr.LONG_S / ssrr.HOP)
     lines = sorted(repeat_lines(R, min_chain, E, K))
@@ -211,15 +222,17 @@ def find_sections(R, St, L, E=None, K=None):
                 if ln[0] < min(p + near, q) and ln[1] >= p:
                     a, b = max(ln[0], p), min(ln[1] + 1, q)
                     src.append([max(int(round(a - lag_at(ln, a))), 0), int(round(b - 1 - lag_at(ln, b - 1))) + 1,
-                                ln[4]])
+                                ln[4], int(round(ln[3] - (ln[1] - ln[0] + 1)))])
             spans.append([int(p), int(q), src])
     for s in spans:                             # drop near-duplicate earlier passages (more than half shared)
         kept = []
-        for a, b, k in sorted(s[2]):
+        for a, b, k, g in sorted(s[2]):
             if kept and min(b, kept[-1][1]) - a > 0.5 * min(b - a, kept[-1][1] - kept[-1][0]):
-                kept[-1][1] = max(kept[-1][1], b)
+                # the nearer line's gap, as a frame on any line nearer than --gap restates: for lines from one
+                # repeat start, the start minus the end of the merged passage (the farther one's would overstate it)
+                kept[-1][1], kept[-1][3] = max(kept[-1][1], b), min(kept[-1][3], g)
             else:
-                kept.append([a, b, k])
+                kept.append([a, b, k, g])
         # a scrap of a repeat that ends just after the section starts is not named beside longer passages
         s[2] = [x for x in kept if x[1] - x[0] >= MIN_SOURCE_S / ssrr.HOP] or kept
     label = np.zeros(T, np.int8)                # 0 other, 1 repeat, 2 static
@@ -237,7 +250,9 @@ def find_sections(R, St, L, E=None, K=None):
             else:
                 kind_ab = kind
             out.append([int(a), int(b), kind_ab, []])
-    out += [[int(a), int(b), "Repeat", [[int(x), int(y), int(k)] for x, y, k in src]] for a, b, src in spans]
+    for a, b, src in spans:                     # Return when most of its frames return, frame by frame
+        kind = "Return" if ret[a:b].sum() > (long[a:b] & ~ret[a:b]).sum() else "Restatement"
+        out.append([int(a), int(b), kind, [[int(x), int(y), int(k), int(g)] for x, y, k, g in src]])
     out.sort()
     merged = []
     for s in out:
@@ -256,13 +271,13 @@ def mmss(frames):
 
 
 def marker_text(kind, src):
-    if kind != "Repeat":
+    if kind not in ("Return", "Restatement"):
         return PREFIX + kind
-    named = ", ".join(f"{mmss(a)}-{mmss(b)}" + (f" ({k:+d})" if k else "") for a, b, k in src[:MAX_LISTED])
-    return f"{PREFIX}Repeat of {named}" + (f" (+{len(src) - MAX_LISTED} more)" if len(src) > MAX_LISTED else "")
+    named = ", ".join(f"{mmss(e[0])}-{mmss(e[1])}" + (f" ({e[2]:+d})" if e[2] else "") for e in src[:MAX_LISTED])
+    return f"{PREFIX}{kind} of {named}" + (f" (+{len(src) - MAX_LISTED} more)" if len(src) > MAX_LISTED else "")
 
 
-def analyze(path, paths, name="phrase"):
+def analyze(path, paths, name="phrase", gap=ssrr.RETURN_GAP_S):
     """(phrase stats, the same with static blocks included, sections, seconds) of one MIDI file. The sections
     come from the matches with static blocks included."""
     notes = ssrr.midi_notes(path)
@@ -273,10 +288,10 @@ def analyze(path, paths, name="phrase"):
     L, tau, tau_s = paths[name]
     E, Es, raw, K = mats[name]
     del mats
-    st, _, _ = ssrr.repetition_stats(E, Es, raw, live, L, tau, tau_s, exclude_static=True, block=block)
-    st0, (_, En, R0, St), _ = ssrr.repetition_stats(E, Es, raw, live, L, tau, tau_s)
+    st, _, _ = ssrr.repetition_stats(E, Es, raw, live, L, tau, tau_s, exclude_static=True, block=block, gap=gap)
+    st0, (_, En, R0, St), _ = ssrr.repetition_stats(E, Es, raw, live, L, tau, tau_s, gap=gap)
     del E, Es, raw, block
-    return st, st0, find_sections(R0, St, L, En, K.numpy()), t_end
+    return st, st0, find_sections(R0, St, L, En, K.numpy(), gap), t_end
 
 
 def seconds_to_tick(mid):
@@ -341,10 +356,10 @@ def inside(path, folder):
         return False
 
 
-def prune_ledger(table, tid, out):
+def prune_ledger(table, tid, out, gap=ssrr.RETURN_GAP_S):
     """Keep in the ledger only rows that describe the files as they are marked now. A file holds the markers of
-    one run, so rows under other thresholds or rules say nothing about it: if any row has other thresholds or
-    rules, every file is marked again. A row whose file is missing is dropped too. A ledger left with no row is
+    one run, so rows under other thresholds, rules or --gap say nothing about it: if any row has other thresholds,
+    rules or gap, every file is marked again. A row whose file is missing is dropped too. A ledger left with no row is
     removed, so that the run writes it afresh with its own columns."""
     if not os.path.exists(table) or os.path.getsize(table) == 0:
         return
@@ -355,11 +370,13 @@ def prune_ledger(table, tid, out):
         sys.exit(f"{table} was not written by ssrr_markers.py: use another --out")
     i, k = head.index("midi_filename"), head.index("thresholds")
     r_ = head.index("rules") if "rules" in head else None
-    keep = body if r_ is not None and all(r[k] == tid and r[r_] == RULES for r in body) else []
+    g_ = head.index("gap") if "gap" in head else None
+    keep = body if r_ is not None and g_ is not None and all(
+        r[k] == tid and r[r_] == RULES and np.isclose(float(r[g_]), gap) for r in body) else []
     keep = [r for r in keep if os.path.isfile(os.path.join(out, r[i]))]
     if len(keep) < len(body):
-        print(f"{len(body) - len(keep)} files in {table} were marked under other thresholds or rules, or are "
-              f"missing: marking them again", file=sys.stderr)
+        print(f"{len(body) - len(keep)} files in {table} were marked under other thresholds, rules or --gap, or "
+              f"are missing: marking them again", file=sys.stderr)
     if not keep:                                # it lists no file: start afresh, with this version's columns
         os.remove(table)                        # (also a header-only ledger, e.g. left by an older version)
     elif len(keep) < len(body):
@@ -371,29 +388,33 @@ def prune_ledger(table, tid, out):
 
 
 def _job(job):
-    src, rel, out, paths, root = job
+    src, rel, out, paths, root, gap = job
     dst = os.path.join(out, rel)
     if inside(os.path.realpath(dst), root):     # e.g. through a link in --out
         raise RuntimeError(f"{dst} lies in the input folder {root}")
-    st, st0, secs, t_end = analyze(src, paths)
+    st, st0, secs, t_end = analyze(src, paths, gap=gap)
     marks = [(a * ssrr.HOP, marker_text(kind, s)) for a, b, kind, s in secs]
     text = ("SSRR phrase: no notes" if st is None else
             f"SSRR phrase: repetition {st['cover']:.1%} ({st0['cover']:.1%} with static blocks), "
-            f"long {st['long']:.1%} ({st0['long']:.1%}), static {st['static']:.1%}")
+            f"long {st['long']:.1%} ({st0['long']:.1%}), return {st['return']:.1%} ({st0['return']:.1%}), "
+            f"static {st['static']:.1%}")
     write_markers(src, dst, marks, text)
     if ssrr.midi_notes(dst) != ssrr.midi_notes(src):
         raise RuntimeError(f"the notes of {dst} differ from {src}")
     nan = float("nan")
+    kinds = [s[2] for s in secs]
     return dict(midi_filename=rel, seconds=t_end,
                 phrase_cover=st["cover"] if st else nan, phrase_long=st["long"] if st else nan,
-                phrase_static=st["static"] if st else nan,
+                phrase_return=st["return"] if st else nan, phrase_static=st["static"] if st else nan,
                 orig_phrase_cover=st0["cover"] if st else nan, orig_phrase_long=st0["long"] if st else nan,
-                repeats=sum(s[2] == "Repeat" for s in secs), statics=sum(s[2] == "Static" for s in secs),
+                orig_phrase_return=st0["return"] if st else nan,
+                repeats=kinds.count("Return") + kinds.count("Restatement"), returns=kinds.count("Return"),
+                restatements=kinds.count("Restatement"), statics=kinds.count("Static"),
                 sections=json.dumps([dict(start=round(a * ssrr.HOP, 2), end=round(min(b * ssrr.HOP, t_end), 2), kind=k,
-                                          earlier=[[round(x * ssrr.HOP, 2), round(y * ssrr.HOP, 2), shift]
-                                                   for x, y, shift in s])
+                                          earlier=[[round(x * ssrr.HOP, 2), round(y * ssrr.HOP, 2), shift,
+                                                    round(g * ssrr.HOP, 2)] for x, y, shift, g in s])
                                      for a, b, k, s in secs], separators=(",", ":")),
-                thresholds=ssrr.thresholds_id(paths), rules=RULES)
+                gap=gap, thresholds=ssrr.thresholds_id(paths), rules=RULES)
 
 
 def main():
@@ -405,6 +426,9 @@ def main():
                     help="workers for files longer than --long_seconds (memory grows with the square of the duration)")
     ap.add_argument("--long_seconds", type=float, default=1200.0)
     ap.add_argument("--thresholds", default=None, help="JSON from 'ssrr.py calibrate --out'")
+    ap.add_argument("--gap", type=float, default=ssrr.RETURN_GAP_S,
+                    help="seconds of other music after the earlier passage for a repeat to be a Return rather than a "
+                         "Restatement (default %(default)s)")
     args = ap.parse_args()
     root, out = os.path.realpath(os.path.expanduser(args.input)), os.path.realpath(os.path.expanduser(args.out))
     if inside(out, root) or inside(root, out):
@@ -425,10 +449,10 @@ def main():
         import pandas as pd
         m = pd.read_csv(meta)
         ends = dict(zip(m.midi_filename, m.duration))
-    jobs = [(os.path.join(root, f), f, out, paths, root) for f in files]
+    jobs = [(os.path.join(root, f), f, out, paths, root, args.gap) for f in files]
     tid = ssrr.thresholds_id(paths)
     table = os.path.join(out, LEDGER)
-    prune_ledger(table, tid, out)
+    prune_ledger(table, tid, out, args.gap)
     key = (lambda j: (j["midi_filename"], j.get("thresholds")) if isinstance(j, dict)
            else (j[1], ssrr.thresholds_id(j[3])))
     long_jobs = [j for j in jobs if ends.get(j[1], 0) > args.long_seconds]
@@ -438,8 +462,9 @@ def main():
         ssrr.run_pool(_job, long_jobs, key, table, args.long_procs or args.procs, "long files: ", ids=ids)
     df = ssrr.run_pool(_job, short_jobs, key, table, args.procs, "files: ", ids=ids)
     df = df[(df.thresholds == tid) & df.midi_filename.isin(files)]
-    print(f"{len(df)} files marked in {out}: {df.repeats.sum()} repeat sections, {df.statics.sum()} static; "
-          f"phrase repetition {df.phrase_cover.mean():.1%} on average")
+    print(f"{len(df)} files marked in {out}: {df.repeats.sum()} repeat sections ({df.returns.sum()} returns, "
+          f"{df.restatements.sum()} restatements), {df.statics.sum()} static; phrase repetition "
+          f"{df.phrase_cover.mean():.1%}, return {df.phrase_return.mean():.1%} on average")
 
 
 if __name__ == "__main__":

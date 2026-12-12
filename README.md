@@ -59,6 +59,10 @@ mean `phrase_cover` of 40.7% (SD 14.8). The opening 2.6–3.1 minutes of MAESTRO
 because a longer excerpt holds more repetition. **Compare samples with real music of the same duration**
 (`ssrr_reference.py`), not with each other's raw values alone.
 
+`phrase_return` is the measure of material coming back after other music, as a theme or a section returns. In 90
+Aria-MIDI validation performances (the first 300 s of each), 17.2% of the frames lie on a long repeat: 11.6% return
+and 5.5% restate (played again straight away, or a figure repeated back to back).
+
 ## Measures
 
 Every measure is computed for two path lengths: `phrase` (8 s) and `motif` (4 s). Apart from `loop`, every measure is
@@ -70,6 +74,9 @@ smoothing window.
 | `phrase_cover` | **Repetition rate.** Share of the frames that repeat earlier material. |
 | `phrase_far` | Share of the frames that repeat material at least 20 s back. |
 | `phrase_long` | Share of the frames on a long repeat: a chain of consecutive repeating frames lasting at least 8 s, whose lag changes by at most 0.5 s from one frame to the next. Such a repeat is at least 8 s longer than its path. |
+| `phrase_return` | Share of the frames on a long repeat that **returns**: at least `--gap` (8 s) of other music lies between the end of the earlier passage and the start of the repeat (A … A). A frame that also lies on a long repeat nearer than that restates instead: in A A A A, the last A lies 20 s past the first, but the music between them is A itself. |
+| `phrase_restate` | Share of the frames on a long repeat that is not a return: a passage played again straight away (A A), or a figure repeated back to back. `phrase_long` = `phrase_return` + `phrase_restate`. |
+| `phrase_prompt_return` | Share of the frames that return to material before `--start`, e.g. a prompt's. Always 0 without `--start`. A line's ends are fuzzy by a second or two, so a return of material just after `--start` can count its first few frames. |
 | `phrase_loop` | Share of the **repeating** frames that are in back-to-back periodic repetition: for some lag *P* at which frame *i* repeats, frame *i − P* also repeats, at a lag within 0.5 s of *P*. |
 | `phrase_static` | Share of the frames inside a static block: material that resembles some earlier frame in any order (see below). |
 | `motif_*` | The same measures with 4 s paths. |
@@ -77,6 +84,7 @@ smoothing window.
 | `seconds` | Duration scored: last onset + 1 s (or `--crop`). |
 | `notes`, `frames` | Number of notes, and number of frames scored. |
 | `silent_share` | Share of the duration spent in gaps of more than 5 s between onsets. This flags samples made mostly of silence: their silent frames are not scored. |
+| `gap` | CSV only: the `--gap` the row was scored with. |
 | `thresholds` | CSV only: the thresholds the row was scored with, as JSON in the format of `calibrate --out`. |
 
 The main measures (no prefix) exclude matches inside static blocks. Without the exclusion, a sample stuck in one short
@@ -84,6 +92,9 @@ figure would count almost every frame as repeating, as `far` and `long`, and as 
 
 The first 8 s (4 s for `motif`) of a piece cannot repeat anything earlier, but they are still scored. Even a piece
 that repeats as much as possible therefore has `cover` < 1.
+
+`return`, `restate` and `prompt_return` are new in 0.3.0; every other measure is unchanged from 0.2.0. A scores CSV
+written by 0.2 has other columns, so 0.3 does not add to it: score into a new `--out`.
 
 ## How it works
 
@@ -128,6 +139,24 @@ Frame *i* **repeats earlier material** at lag *i − j* when all three condition
 
 Every lag at which a frame repeats is kept. A passage heard a third time can therefore match both earlier
 occurrences, and a short repeat does not hide a longer one that overlaps it.
+
+**Returns versus restatements.** A long repeat is a line of *n* frames at lag *P*. A path that half overlaps a repeat
+already matches, so the line spans about the repeated passage itself, and *P − n* frames of other music lie between
+the end of the earlier passage and the start of the repeat. On synthetic pieces A–B–A with exact copies of A (12–40
+s) and B lasting 0–20 s, *P − n* came out 1–2 s short of B's length. Under a tempo difference the lag drifts along
+the line, and the gap is read with the lag at each frame. A frame **returns** when every long line it lies on leaves
+at least `--gap` seconds (default 8 s, one phrase path); if any leaves less, it **restates**.
+
+The default sits in a sparse part of the distribution, not at a natural break. In the 90 Aria validation
+performances (first 300 s each), the most distant long line of each frame on a long repeat leaves:
+
+| Music between | < 0 s (overlapping) | 0–2 s | 2–14 s | 14–20 s | 20–30 s | ≥ 30 s |
+|---|---|---|---|---|---|---|
+| Share of the long frames | 11.7% | 1.8% | 17.9% | 3.4% | 10.9% | 54.2% |
+
+The 2–14 s band holds passages repeated after a short link or episode, where either name fits; 14–20 s is the
+sparsest. The share of frames that return moves little with the gap: 12.5% at 6 s, 11.6% at 8 s, 10.2% at 16 s.
+Report the gap you used, and try another to check that a conclusion does not hang on it.
 
 ## Thresholds and calibration
 
@@ -214,16 +243,18 @@ With the package installed, the same command is `ssrr-markers`.
 **What each copy gets.** The first track receives:
 
 - a text event at 0 s with the piece's phrase scores, e.g.
-  `SSRR phrase: repetition 39.3% (40.8% with static blocks), long 0.0% (31.0%), static 16.9%`. The first numbers
-  are `phrase_cover` and `phrase_long`, as `ssrr.py score` reports them; the numbers in brackets are the same
-  measures with static blocks included (`orig_phrase_cover`, `orig_phrase_long`), which the sections follow;
+  `SSRR phrase: repetition 39.3% (40.8% with static blocks), long 0.0% (31.0%), return 0.0% (20.3%), static 16.9%`.
+  The first numbers are `phrase_cover`, `phrase_long` and `phrase_return`, as `ssrr.py score` reports them; the
+  numbers in brackets are the same measures with static blocks included (`orig_phrase_cover`, `orig_phrase_long`,
+  `orig_phrase_return`), which the sections follow;
 - a marker at the start of every section. The sections follow one another without gaps and cover the whole piece.
   Every marker starts with `SSRR `, which tells it apart from the file's own markers.
 
 | Marker | Section |
 |---|---|
-| `SSRR Repeat of 0:05-0:20` | A long repeat, as `orig_phrase_long` counts it: a chain of at least 8 s of frames that repeat earlier material, whose lag moves by at most 0.5 s from one frame to the next. The marker names the earlier passage (m:ss–m:ss). When the passage repeats several earlier occurrences, up to three are named and `(+N more)` counts the rest. |
-| `SSRR Repeat of 0:03-0:15 (-3)` | A transposed repeat: here the passage of 0:03–0:15 comes back 3 semitones lower. `(+3)` would be 3 semitones higher. |
+| `SSRR Return of 0:00-0:18` | A long repeat, as `orig_phrase_long` counts it (a chain of at least 8 s of frames that repeat earlier material, whose lag moves by at most 0.5 s from one frame to the next), that comes back after other music: most of its frames return, as `orig_phrase_return` counts them. The marker names the earlier passage (m:ss–m:ss). When the passage repeats several earlier occurrences, up to three are named and `(+N more)` counts the rest. |
+| `SSRR Restatement of 0:05-0:20` | A long repeat most of whose frames restate: the passage played again straight away, or a figure repeated back to back, with less than `--gap` (8 s) of other music since the earlier passage. |
+| `SSRR Return of 0:03-0:15 (-3)` | A transposed repeat: here the passage of 0:03–0:15 comes back 3 semitones lower. `(+3)` would be 3 semitones higher. |
 | `SSRR Static` | At least 8 s inside a static block that is not part of a repeat. |
 | `SSRR Other` | Everything else: new material, and repeats too short or too unsteady to count as long. |
 
@@ -233,12 +264,16 @@ Rules for drawing the sections:
   place does not count as repetition. But a passage made of such figures (an arpeggio held over each chord, say)
   that comes back later is still a repeat, and is marked as one. For example, a performance of Chopin's Étude
   Op. 10 No. 8 (`2014/MIDI-UNPROCESSED_16-18_R1_2014_MID--AUDIO_18_R1_2014_wav--3.midi`) has `phrase_long` 0.0%
-  but `orig_phrase_long` 31.0%. It gets Repeat sections at 0:26, 0:46 and 1:33.
+  but `orig_phrase_long` 31.0%. It gets a Restatement at 0:26 (of 0:05–0:20, 6 s after it ends), a Return at 0:46
+  (of 0:03–0:15, 3 semitones lower) and a Return of the opening at 1:33.
+- A section is a Return when most of its frames return by the rule of `phrase_return` (a frame also on a long
+  repeat nearer than `--gap` restates), and a Restatement otherwise. A Return section can therefore name an earlier
+  passage that it also restates, and the reverse: each earlier passage carries its own gap in `sections.csv`.
 - A repeat's transposition is the one (from −6 to +5 semitones) of its best match at each frame. Where it changes
   for at least 8 s, the repeat is cut into two sections; a shorter change does not cut it.
 - Pieces of one repeat less than 8 s apart, at the same transposition and at lags within 2 s of each other, are
   joined: a repeat broken by a short dropout stays one.
-- A new Repeat section starts wherever another repeat begins. Starts within 4 s of each other count as one. Each
+- A new Return or Restatement section starts wherever another repeat begins. Starts within 4 s of each other count as one. Each
   earlier passage therefore lies before the marker that names it.
 - Where a repeat and a static block overlap, the repeat wins.
 - An earlier passage shorter than 2 s is not named when a longer one is. This is the end of a repeat that stops
@@ -258,15 +293,15 @@ shorter than 8 s are not marked.
 | Column | Content |
 |---|---|
 | `midi_filename` | Path relative to the input folder, as in MAESTRO's CSV. |
-| `seconds`, `phrase_cover`, `phrase_long`, `phrase_static`, `orig_phrase_cover`, `orig_phrase_long`, `thresholds` | As in `ssrr.py score`. |
-| `repeats`, `statics` | Number of Repeat and Static sections. |
-| `sections` | JSON list of `{"start", "end", "kind", "earlier": [[start, end, transposition], ...]}`, in seconds and semitones. `earlier` lists every earlier passage, not only the three a marker names. |
-| `rules` | The version of the marking rules (currently `2`). |
+| `seconds`, `phrase_cover`, `phrase_long`, `phrase_return`, `phrase_static`, `orig_phrase_cover`, `orig_phrase_long`, `orig_phrase_return`, `gap`, `thresholds` | As in `ssrr.py score`. |
+| `repeats`, `returns`, `restatements`, `statics` | Number of repeat sections (Return and Restatement together), of each kind, and of Static sections. |
+| `sections` | JSON list of `{"start", "end", "kind", "earlier": [[start, end, transposition, gap], ...]}`, in seconds and semitones. `earlier` lists every earlier passage, not only the three a marker names; `gap` is the music between the end of that earlier passage and the start of the repeat along its line (*P − n*; negative where the two overlap, as in a figure repeated back to back). Earlier passages that share more than half their length are listed as one, with the smallest of their gaps: a frame on a repeat nearer than `--gap` restates. |
+| `rules` | The version of the marking rules (currently `3`: rules 2 marked every long repeat `Repeat of`). |
 
-`sections.csv` describes the files as they are marked now. A rerun under the same thresholds and rules skips the
-files it lists (if they are still there), so an interrupted run resumes. Each file holds the markers of one run, so
-a run under other `--thresholds`, or by a version of `ssrr_markers.py` with other rules, marks every file again.
-To mark every file again under the same thresholds and rules, delete `sections.csv`.
+`sections.csv` describes the files as they are marked now. A rerun under the same thresholds, gap and rules skips
+the files it lists (if they are still there), so an interrupted run resumes. Each file holds the markers of one run,
+so a run under other `--thresholds` or another `--gap`, or by a version of `ssrr_markers.py` with other rules, marks
+every file again. To mark every file again under the same settings, delete `sections.csv`.
 
 **Long files.** Memory grows with the square of the duration. The longest MAESTRO performance (44 minutes) needs
 about 7 minutes and 7.1 GB on one thread. Files longer than `--long_seconds` (1200 s) therefore run first, with
@@ -275,9 +310,9 @@ every file runs with `--procs`.
 
 ### Result on MAESTRO v3.0.0
 
-These figures come from the first version of the rules (`rules` 1): static blocks were left out and transpositions
-were not marked. Under the current rules, more passages are marked as Repeat (and fewer as Static or Other), and the
-Bach example below may change.
+These figures come from the first version of the rules (`rules` 1): static blocks were left out, transpositions
+were not marked, and every long repeat was a Repeat section. Under the current rules, more passages are marked as
+repeats (and fewer as Static or Other), each as a Return or a Restatement; the Bach example below shows the change.
 
 All 1276 performances (198 hours) were marked in 20 to 45 minutes with the command above, depending on the load of
 the shared 96-core server:
@@ -297,12 +332,23 @@ because pieces of one repeat are joined across short dropouts. The remaining rep
 shorter than 8 s, which stay in Other.
 
 For example, `2014/MIDI-UNPROCESSED_16-18_R1_2014_MID--AUDIO_16_R1_2014_wav--1.midi` is Bach's Prelude and Fugue in
-C major, BWV 846 (239 s). It gets the text `SSRR phrase: repetition 33.5%, long 18.1%, static 9.4%` and three markers:
+C major, BWV 846 (239 s). Under rules 1 it got the text `SSRR phrase: repetition 33.5%, long 18.1%, static 9.4%`
+and three markers:
 
 ```
 0:00  SSRR Other
 1:22  SSRR Repeat of 0:19-1:02
 2:03  SSRR Other
+```
+
+Under rules 3 the repeat at 1:22 is a Return found 5 semitones up, and a second one appears at 3:22:
+
+```
+0:00  SSRR Other
+1:22  SSRR Return of 0:19-1:02 (+5)
+2:04  SSRR Other
+3:22  SSRR Return of 2:37-2:46
+3:32  SSRR Other
 ```
 
 ## Python API
@@ -312,12 +358,13 @@ import ssrr
 
 notes = ssrr.midi_notes("piece.mid")         # [(onset_seconds, pitch, velocity), ...], drums excluded
 s = ssrr.score_notes(notes)                  # dict: seconds, notes, frames, silent_share, phrase_cover, ...
-print(f"repetition rate {s['phrase_cover']:.1%}")
+print(f"repetition rate {s['phrase_cover']:.1%}, return {s['phrase_return']:.1%}")
 
 ssrr.score_file("piece.mid", crop=120.0)     # first 120 s only, as the real reference excerpts are cut
 ssrr.score_notes(notes, start=30.0)          # score frames from 30 s on (e.g. a continuation after a prompt),
                                              # matched against everything before them
 ssrr.score_notes(notes, paths=ssrr.load_thresholds("thresholds.json"))
+ssrr.score_notes(notes, gap=16.0)            # count as returns only repeats after at least 16 s of other music
 ```
 
 Notes from any source, such as decoded model tokens, can be passed directly as `(onset seconds, pitch, velocity)`
@@ -329,23 +376,25 @@ tuples, without writing MIDI.
 
 | Option | Default | |
 |---|---|---|
-| `--out` | temporary file | Per-file CSV. Rows already in it under the same `--start`, `--crop` and `--thresholds` are kept and not rescored, so an interrupted run resumes. |
+| `--out` | temporary file | Per-file CSV. Rows already in it under the same `--start`, `--crop`, `--thresholds` and `--gap` are kept and not rescored, so an interrupted run resumes. |
 | `--procs` | half the CPUs | Worker processes, each single-threaded. |
 | `--start` | 0 | Score only the frames from this time (s) on. |
 | `--crop` | off | Score only the first *N* seconds of every file. |
 | `--thresholds` | built-in | JSON from `calibrate --out`. |
+| `--gap` | 8 | Seconds of other music between a long repeat and its earlier passage for it to return rather than restate. |
 
 `python ssrr.py calibrate`: `--metadata` (required), `--split` (default `validation`, or `all`), `--pairs 60`,
 `--max_seconds 300`, `--fpr 0.02`, `--max_files` (a random subset, for a quick check), `--threads`, `--out`.
 
 `python ssrr_reference.py SCORES.csv --reference REF --out DIR`: `--bin 0.05`, `--real_pieces 200`,
-`--min_real 20`, `--min_seconds 270`, `--seed 0`, `--procs`, `--thresholds`.
+`--min_real 20`, `--min_seconds 270`, `--seed 0`, `--procs`, `--thresholds`, `--gap 8` (the scores' gap: only rows
+scored under it are used, and the real excerpts are scored with it).
 
 `python ssrr_plot.py FILE [FILE ...]`: `--labels`, `--path phrase|motif`, `--thresholds`, `--out` (writes `.png`
 and `.pdf`).
 
 `python ssrr_markers.py INPUT --out DIR`: `--procs` (half the CPUs), `--long_procs` (default: `--procs`),
-`--long_seconds 1200`, `--thresholds`.
+`--long_seconds 1200`, `--thresholds`, `--gap 8`.
 
 ## Runtime and memory
 
@@ -382,17 +431,19 @@ The tests build synthetic pieces and check that:
 - an exact repeat, and a transposed, slower and varied repeat, cover the second half;
 - a held texture is static, not repetition;
 - a looped ostinato counts as repetition only when static blocks are included;
+- a long repeat is a return after other music (A B A) and a restatement straight away (A A) or in a loop (A A A A),
+  `--gap` moves the line between the two, and `prompt_return` counts only returns to material before `--start`;
 - `--start` and `--crop` behave as documented;
-- the CLI resumes from its CSV;
+- the CLI resumes from its CSV, and scores again under other thresholds or another `--gap`;
 - `ssrr_markers.py`:
   - marks a repeat where it starts and names the passage it repeats, also when the repeat's band of lags merges and
-    splits;
+    splits, as a Return after other music and a Restatement straight away;
   - names a transposed repeat with its transposition, and cuts a repeat where the transposition changes;
   - marks a repeat made of static blocks, which `phrase_long` leaves out;
   - leaves the notes, the input and the file's own markers unchanged, also when `--out` contains the input or links
     into it;
   - places markers by the tempo that plays when several tempo changes share a tick;
-  - marks files again when they are missing or were marked under other thresholds or rules.
+  - marks files again when they are missing or were marked under other thresholds, rules or `--gap`.
 
 ## References
 

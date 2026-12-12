@@ -14,11 +14,13 @@ tempo differ, and it may be transposed. This measure tolerates all of these:
               is not inside a static block (at either path length).
 
 Measures over the scored frames: cover (the repetition rate), far (a repeat >= 20 s back), long (in a repeat lasting
->= 8 s at a steady lag), loop (share of the repeating frames in back-to-back periodic repetition) and static (inside
-a static block). See README.md.
+>= 8 s at a steady lag), split into return (at least --gap, 8 s, of other music between the earlier passage and the
+repeat: A ... A) and restate (less: A A, or a figure repeated back to back), prompt_return (a return of material
+before --start, e.g. a prompt's), loop (share of the repeating frames in back-to-back periodic repetition) and static
+(inside a static block). See README.md.
 
 Usage:
-    python ssrr.py score samples/ [more_samples/ | name=dir/ | file.mid ...] [--out scores.csv] [--procs 8]
+    python ssrr.py score samples/ [more_samples/ | name=dir/ | file.mid ...] [--out scores.csv] [--procs 8] [--gap 8]
     python ssrr.py calibrate --metadata maestro-v3.0.0.csv [--split validation] [--out thresholds.json]
 """
 import argparse
@@ -39,11 +41,13 @@ SLOPES = [0.66, 0.8, 1.0, 1.25, 1.5]          # relative tempo of the two passag
 SHIFTS = range(-6, 6)                         # transpositions in semitones
 FAR_S = 20.0                                  # a repeat at least this far back is "far"
 LONG_S = 8.0                                  # a repeat this much longer than its path is "long"
+RETURN_GAP_S = 8.0                            # a long repeat at least this far from the end of its earlier passage
+                                              # "returns"; nearer, it "restates" (default of --gap)
 SILENT_GAP = 5.0                              # silent_share: time in gaps longer than this between onsets
 # path name: (path length in frames, line threshold tau, static threshold tau_static). Calibrated on Aria-MIDI
 # validation (60 pairs of 300 s performances of different works, 2% false-positive rate); see ``calibrate``.
 PATHS = {"phrase": (32, 0.195, 0.312), "motif": (16, 0.298, 0.402)}
-STATS = ["cover", "far", "long", "loop", "static"]
+STATS = ["cover", "far", "long", "return", "restate", "prompt_return", "loop", "static"]
 MIDI_EXT = (".mid", ".midi")
 
 
@@ -153,6 +157,48 @@ def chain(cur, prev, prev_len, tol=2):
     return best
 
 
+def line_chains(R):
+    """For a T x T bool repeat matrix (numpy: frame i repeats frame j): which frames repeat, the lags at which each
+    does (sorted), and per lag the frames in the longest chain ending (fwd) and starting (bwd) there, each step to a
+    lag within 2 frames (0.5 s) of the one before. The line through (frame, lag) is fwd + bwd - 1 frames long. Every
+    (frame, lag) starts or continues its own line, so a short repeat never hides a long one overlapping it."""
+    T = len(R)
+    rep = R.any(1)
+    lags = [np.sort(f - np.nonzero(R[f])[0]) if rep[f] else None for f in range(T)]
+    fwd = [np.ones(len(x), int) if x is not None else None for x in lags]
+    bwd = [np.ones(len(x), int) if x is not None else None for x in lags]
+    for f in range(1, T):
+        if rep[f] and rep[f - 1]:
+            fwd[f] = 1 + chain(lags[f], lags[f - 1], fwd[f - 1])
+    for f in range(T - 2, -1, -1):
+        if rep[f] and rep[f + 1]:
+            bwd[f] = 1 + chain(lags[f], lags[f + 1], bwd[f + 1])
+    return rep, lags, fwd, bwd
+
+
+def line_kinds(lags, fwd, bwd, gap=RETURN_GAP_S, start=0):
+    """Per frame, from ``line_chains``: on a long line (long), a return (ret) and a return to a frame before ``start``
+    (ret_prompt); restate is long & ~ret. A line of n frames at lag P leaves P - n frames of other music between the
+    earlier passage and the repeat (see ``repetition_stats``); it returns when that is at least ``gap`` seconds. A
+    frame also on a long line nearer than that restates."""
+    T, min_line = len(lags), int(LONG_S / HOP)
+    long, ret, ret_prompt = np.zeros(T, bool), np.zeros(T, bool), np.zeros(T, bool)
+    for f in range(T):
+        if lags[f] is None:
+            continue
+        n = fwd[f] + bwd[f] - 1
+        on = n >= min_line
+        if not on.any():
+            continue
+        long[f] = True
+        hit = on & (lags[f] - n >= gap / HOP)
+        # in A A A A the last A lies 20 s past the first, but what lies between is A itself
+        if hit.any() and not (on & ~hit).any():
+            ret[f] = True
+            ret_prompt[f] = bool((f - lags[f][hit] < start).any())
+    return long, ret, ret_prompt
+
+
 def repetition(X, live, L, tau_line, tau_static, start=0, exclude_static=False):
     """cover / far / loop / static over the live frames from ``start`` on; the matrices for a picture; each
     frame's best line contrast against earlier frames."""
@@ -160,8 +206,19 @@ def repetition(X, live, L, tau_line, tau_static, start=0, exclude_static=False):
     return repetition_stats(E, Es, raw, live, L, tau_line, tau_static, start, exclude_static)
 
 
-def repetition_stats(E, Es, raw, live, L, tau_line, tau_static, start=0, exclude_static=False, block=None):
+def repetition_stats(E, Es, raw, live, L, tau_line, tau_static, start=0, exclude_static=False, block=None,
+                     gap=RETURN_GAP_S):
     """The statistics of ``repetition`` from precomputed matrices (so several variants share one SSM).
+
+    return / restate split long: a frame on a long line at lag P returns if the line leaves at least ``gap`` seconds
+    of other music between the earlier passage's end and the repeat's start, P - n frames for a line of n frames
+    (a path half overlapping a repeat already matches, so a line spans about the repeated passage itself: for an
+    exact copy P - n is about 1 s short of the true gap). With the lag of the frame itself: under a tempo
+    difference the lag drifts along the line, and the gap is read with the lag at that frame. A frame that is also
+    on a long line nearer than ``gap`` restates: in A A A A the last A lies two copies past the first, but the
+    music between them is A again, not other music. prompt_return: a return whose earlier frame (the path's
+    centre) lies before ``start``. A line's ends are fuzzy by a second or two, so a return of material just after
+    ``start`` can count its first few frames, and one of material ending just before it can miss its last few.
 
     exclude_static: a match of frame i to an earlier frame j does not count as a repeat when the pair lies
     inside a block (static similarity of (i, j) above tau_static). The line contrast keeps most blocks out,
@@ -179,25 +236,12 @@ def repetition_stats(E, Es, raw, live, L, tau_line, tau_static, start=0, exclude
     R = Em > tau_line
     if exclude_static:
         R = R & ~(Es > tau_static if block is None else block)
-    rep = R.any(1).numpy()          # == best > tau_line without the exclusion
     far = (R & ((i - j) >= int(FAR_S / HOP))).any(1).numpy()
     # Every lag at which a frame repeats, not only its best: a passage heard three times matches both earlier
     # copies about equally, and which one scores highest is noise (or, for exact copies, a tie).
-    Rn = R.numpy()
-    lags = [np.sort(f - np.nonzero(Rn[f])[0]) if rep[f] else None for f in range(T)]
-    # Path lengths: every (frame, lag) starts or continues its own line, so a short repeat never hides a long
-    # one overlapping it. fwd / bwd = frames in the longest chain ending / starting there, each step to a lag
-    # within 2 frames (0.5 s) of the one before; the line through it is fwd + bwd - 1 frames long.
-    fwd = [np.ones(len(x), int) if x is not None else None for x in lags]
-    bwd = [np.ones(len(x), int) if x is not None else None for x in lags]
-    for f in range(1, T):
-        if rep[f] and rep[f - 1]:
-            fwd[f] = 1 + chain(lags[f], lags[f - 1], fwd[f - 1])
-    for f in range(T - 2, -1, -1):
-        if rep[f] and rep[f + 1]:
-            bwd[f] = 1 + chain(lags[f], lags[f + 1], bwd[f + 1])
-    longest = np.array([(fwd[f] + bwd[f] - 1).max() if rep[f] else 0 for f in range(T)])
-    long = longest >= int(LONG_S / HOP)
+    rep, lags, fwd, bwd = line_chains(R.numpy())     # rep == best > tau_line without the exclusion
+    long, ret, ret_prompt = line_kinds(lags, fwd, bwd, gap, start)
+    restate = long & ~ret
     # loop: for some lag P the frame repeats, the frame P before repeats at a lag within 2 frames of P too
     loop = np.zeros(T, bool)
     for f in np.where(rep)[0]:
@@ -211,9 +255,11 @@ def repetition_stats(E, Es, raw, live, L, tau_line, tau_static, start=0, exclude
     sel &= live
     n = int(sel.sum())
     nan = float("nan")
-    stats = dict(frames=n, cover=float(rep[sel].mean()) if n else nan, far=float(far[sel].mean()) if n else nan,
+    share = lambda m: float(m[sel].mean()) if n else nan
+    stats = dict(frames=n, cover=share(rep), far=share(far),
                  loop=float(loop[sel].sum() / max(rep[sel].sum(), 1)) if n else nan,
-                 static=float(static[sel].mean()) if n else nan, long=float(long[sel].mean()) if n else nan)
+                 static=share(static), long=share(long), **{"return": share(ret)}, restate=share(restate),
+                 prompt_return=share(ret_prompt))
     return stats, (raw.numpy(), E.numpy(), R.numpy(), (Es > tau_static).numpy() & earlier.numpy()), best.numpy()
 
 
@@ -232,7 +278,7 @@ def path_matrices(notes, t_end, paths=None, shift=()):
 
 # ----------------------------------------------------------------------------- scoring
 
-def score_notes_both(notes, t_from, t_to, paths=None):
+def score_notes_both(notes, t_from, t_to, paths=None, gap=RETURN_GAP_S):
     """{"main": {path: stats}, "orig": {path: stats}}. main excludes matches inside a static block at either path
     length (see ``repetition_stats``); orig keeps them. One SSM per path length serves both."""
     paths = paths or PATHS
@@ -242,7 +288,7 @@ def score_notes_both(notes, t_from, t_to, paths=None):
         E, Es, raw = mats[name]
         for key, excl in (("main", True), ("orig", False)):
             out[key][name], _, _ = repetition_stats(E, Es, raw, live, L, tau_line, tau_static,
-                                                    start=int(t_from / HOP), exclude_static=excl, block=block)
+                                                    start=int(t_from / HOP), exclude_static=excl, block=block, gap=gap)
     return out
 
 
@@ -254,7 +300,7 @@ def metric_names(paths=None):
     return main + [f"orig_{p}_{s}" for p in paths for s in STATS if s != "static"]
 
 
-def score_notes(notes, end=None, start=0.0, crop=None, paths=None):
+def score_notes(notes, end=None, start=0.0, crop=None, paths=None, gap=RETURN_GAP_S):
     """Repetition measures of one piece, as a flat dict.
 
     notes  (onset seconds, pitch 0-127, velocity 1-127) tuples, e.g. from ``midi_notes``
@@ -263,6 +309,7 @@ def score_notes(notes, end=None, start=0.0, crop=None, paths=None):
     crop   keep the first ``crop`` seconds: notes with onset < crop - 1 s, scored over crop seconds (how the real
            reference excerpts are cut, so that a whole sample and a crop of the same length are measured alike)
     paths  thresholds {name: (frames, tau, tau_static)}; default PATHS
+    gap    seconds of other music a long repeat needs after its earlier passage to count as a return (RETURN_GAP_S)
 
     Returns seconds (= end), notes, frames (scored), silent_share (share of the duration in gaps > 5 s between
     onsets), then the columns of ``metric_names``."""
@@ -276,7 +323,7 @@ def score_notes(notes, end=None, start=0.0, crop=None, paths=None):
     end = end if end is not None else max(n[0] for n in notes) + 1.0
     on = np.sort([n[0] for n in notes])              # notes may come unordered, e.g. merged from several tracks
     gaps = np.diff(np.concatenate([[0.0], on, [end]]))
-    st = score_notes_both(notes, start, end, paths)
+    st = score_notes_both(notes, start, end, paths, gap)
     out.update(seconds=end, frames=st["main"][next(iter(paths))]["frames"],
                silent_share=float(gaps[gaps > SILENT_GAP].sum() / end))
     out.update({f"{p}_{s}": st["main"][p][s] for p in paths for s in STATS})
@@ -284,9 +331,9 @@ def score_notes(notes, end=None, start=0.0, crop=None, paths=None):
     return out
 
 
-def score_file(path, start=0.0, crop=None, paths=None):
+def score_file(path, start=0.0, crop=None, paths=None, gap=RETURN_GAP_S):
     """``score_notes`` of a MIDI file."""
-    return score_notes(midi_notes(path), start=start, crop=crop, paths=paths)
+    return score_notes(midi_notes(path), start=start, crop=crop, paths=paths, gap=gap)
 
 
 def load_thresholds(path):
@@ -378,9 +425,10 @@ SCORE_IDS = ("group", "file", "thresholds")             # identifier columns of 
 
 
 def _score_job(job):
-    group, path, start, crop, paths = job
+    group, path, start, crop, paths, gap = job
     return dict(group=group, file=path, start=start, crop=crop if crop is not None else float("nan"),
-                **score_file(path, start=start, crop=crop, paths=paths), thresholds=thresholds_id(paths))
+                **score_file(path, start=start, crop=crop, paths=paths, gap=gap), gap=gap,
+                thresholds=thresholds_id(paths))
 
 
 def summarize(df, cols, by="group"):
@@ -396,17 +444,18 @@ def summarize(df, cols, by="group"):
 def cmd_score(args):
     paths = load_thresholds(args.thresholds)
     items = expand_inputs(args.inputs)
-    jobs = [(g, f, args.start, args.crop, paths) for g, f in items]
+    jobs = [(g, f, args.start, args.crop, paths, args.gap) for g, f in items]
     out = args.out
     if out is None:
         import tempfile
         out = os.path.join(tempfile.mkdtemp(prefix="ssrr_"), "scores.csv")
     def key(j):
-        g, f, s, c, t = ((j["group"], j["file"], j["start"], j["crop"], j.get("thresholds")) if isinstance(j, dict)
-                         else (*j[:4], thresholds_id(j[4])))
-        return g, f, round(float(s), 6), -1.0 if c is None or np.isnan(c) else round(float(c), 6), t
+        g, f, s, c, t, gap = ((j["group"], j["file"], j["start"], j["crop"], j.get("thresholds"), j.get("gap"))
+                              if isinstance(j, dict) else (*j[:4], thresholds_id(j[4]), j[5]))
+        return (g, f, round(float(s), 6), -1.0 if c is None or np.isnan(c) else round(float(c), 6), t,
+                None if gap is None else round(float(gap), 6))      # None: a row from before --gap, never reused
     df = run_pool(_score_job, jobs, key, out, args.procs, ids=SCORE_IDS)
-    want = {key(j) for j in jobs}         # the CSV may hold other files, or other --start / --crop / --thresholds
+    want = {key(j) for j in jobs}         # the CSV may hold other files, or other --start / --crop / --thresholds / --gap
     df = df[[key(r) in want for r in df.to_dict("records")]].drop_duplicates(["group", "file"])
     show = [f"{p}_{s}" for p in paths for s in STATS if p == "phrase" or s == "cover"]
     print(summarize(df, show))
@@ -515,6 +564,9 @@ def main():
     s.add_argument("--start", type=float, default=0.0, help="score only frames from this time (s) on")
     s.add_argument("--crop", type=float, default=None, help="score only the first CROP seconds of every file")
     s.add_argument("--thresholds", default=None, help="JSON from 'calibrate --out' (default: built-in PATHS)")
+    s.add_argument("--gap", type=float, default=RETURN_GAP_S,
+                   help="seconds of other music between a long repeat and its earlier passage for it to count as a "
+                        "return rather than a restatement (default %(default)s)")
     c = sub.add_parser("calibrate", help="thresholds for each path length, on pairs of unrelated pieces")
     c.add_argument("--metadata", required=True, help="MAESTRO-style CSV, e.g. maestro-v3.0.0.csv")
     c.add_argument("--split", default="validation", help="value of the CSV's split column, or 'all'")

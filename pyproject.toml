@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ssrr-midi"                      # "ssrr" is taken on PyPI; the module is still imported as ssrr
-version = "0.2.0"
+version = "0.3.0"
 description = "Self-Similarity Repetition Rate: how much of a performance-MIDI piece repeats earlier material"
 readme = "README.md"
 license = "MIT"
